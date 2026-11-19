@@ -13,17 +13,24 @@ SQLite database. Covers:
            orphans exist
   Phase C  concurrency storm: parallel scanner / fixers / deleters / bad
            writers / invariant monitor across both processes
+  Phase D  online index trial: snapshot copy while BOTH processes write the
+           main db, query plan + SQLite VM steps before/after a service_id
+           index (replica only), record consistency gate, time-limit phase
+           reporting, replica cleanup
 
 Usage:
   python3 tests/selftest.py [--app1 8001] [--app2 8002] \
-      [--restart-hook "shell command to restart the app1 process"]
+      [--restart-hook "shell command to restart the app1 process"] \
+      [--data-dir /tmp/fkdemo]   # local runs: enables filesystem-level checks
 
 For Docker Compose:  --restart-hook "docker compose restart app1"
 """
 
 import argparse
 import json
+import os
 import random
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -32,6 +39,7 @@ import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
 CHECKS = 0
 FAILURES = []
@@ -434,12 +442,174 @@ def phase_c(app1, app2):
     expect("DELETE", app2, f"/services/{svc_ids[0]}", None, 409, "C5 delete referenced svc rejected after enable")
 
 
+# --------------------------------------------------------------------------- #
+# Phase D: online index trial (snapshot copy + before/after index measurement)
+# --------------------------------------------------------------------------- #
+
+def phase_d(app1, app2, data_dir):
+    print("== Phase D: online index trial on a replica ==")
+
+    expect("POST", app1, "/demo/reset", None, 200, "D0 reset")
+    expect("POST", app1, "/demo/seed?services=25&deployments=60000", None, 200,
+           "D0 seed 25 services + 60000 deployments")
+    st, js = req("GET", app1, "/services")
+    sid = js["services"][0]["id"]
+    total_after_seed = sum(s["deployment_count"] for s in js["services"])
+    check(total_after_seed == 60000, f"D0 seeded rows visible ({total_after_seed})")
+
+    body = {"service_id": sid, "id_min": 1, "id_max": 2**53 - 1, "time_limit_ms": 30000}
+
+    # ---- D1: full trial; records gate the performance comparison ----
+    st, js = req("POST", app2, "/index-trial", body)
+    check(st == 200, f"D1 trial ok [-> {st}]" + ("" if st == 200 else f" body={js}"))
+    if st != 200:
+        return
+    ph = js["phases"]
+    check(js["records_match"] is True, "D1 records identical with/without index")
+    perf = js.get("performance") or {}
+    check(perf.get("vm_steps_after", 10**18) < perf.get("vm_steps_before", 0),
+          f"D1 index cut VM steps ({perf.get('vm_steps_before')} -> {perf.get('vm_steps_after')})")
+    plan_before = " | ".join(ph["query_without_index"]["plan"])
+    plan_after = " | ".join(ph["query_with_index"]["plan"])
+    check("idx_deployments_service_id" not in plan_before,
+          "D1 before-plan does not use the new index")
+    check("idx_deployments_service_id" in plan_after,
+          "D1 after-plan uses idx_deployments_service_id")
+    check(ph["query_with_index"]["rows"] == ph["query_without_index"]["rows"] > 0,
+          "D1 both queries returned the same non-zero row count")
+    check(ph["copy"]["main_snapshot_released"] is True,
+          "D1 main-db snapshot released as soon as the replica was ready")
+    check(ph["copy"]["deployments_in_snapshot"] == 60000,
+          "D1 snapshot holds all seeded rows")
+    check(js["main_db_index_present_after_trial"] == [],
+          "D1 main db gained no index (trial stayed on the replica)")
+    check(js["replica_cleaned_up"] is True, "D1 replica file removed after the trial")
+    copy_ms = ph["copy"]["ms"]
+    query_ms = ph["query_without_index"]["ms"]
+    index_ms = ph["create_index"]["ms"]
+
+    # ---- D2: writers on BOTH apps keep writing the main db during the copy ----
+    stop = threading.Event()
+    writes = {"app1": [], "app2": []}
+
+    def hammer(port, key):
+        while not stop.is_set():
+            stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+            st2, _ = req("POST", port, "/deployments", {"service_id": sid, "note": "interleaved"})
+            writes[key].append((stamp, st2))
+
+    threads = [threading.Thread(target=hammer, args=(app1, "app1")),
+               threading.Thread(target=hammer, args=(app2, "app2"))]
+    for t in threads:
+        t.start()
+    body2 = {**body, "time_limit_ms": 60000, "copy_pause_ms_per_tick": 5}
+    st, js = req("POST", app1, "/index-trial", body2)
+    stop.set()
+    for t in threads:
+        t.join()
+    check(st == 200 and js.get("records_match") is True,
+          f"D2 trial completed under write load [-> {st}]")
+    if st == 200:
+        cs = js["phases"]["copy"]["started_at"]
+        ce = js["phases"]["copy"]["finished_at"]
+        total_written = 0
+        for key in ("app1", "app2"):
+            oks = [t for t, s in writes[key] if s == 201]
+            bad = [s for _, s in writes[key] if s != 201]
+            inside = [t for t in oks if cs <= t <= ce]
+            total_written += len(oks)
+            check(not bad, f"D2 {key}: all {len(writes[key])} writes succeeded during the trial"
+                           + ("" if not bad else f" (bad: {bad[:3]})"))
+            check(len(inside) > 0,
+                  f"D2 {key}: {len(inside)} writes committed INSIDE the copy window")
+        st, js2 = req("GET", app1, "/services")
+        total = sum(s["deployment_count"] for s in js2["services"])
+        check(total == 60000 + total_written,
+              f"D2 every interleaved write landed in the main db ({total} == 60000 + {total_written})")
+
+    # ---- D3: the time limit stops the trial and names the phase ----
+    st, js = req("POST", app1, "/index-trial", {**body, "time_limit_ms": 1})
+    phase = js.get("detail", {}).get("phase") if isinstance(js.get("detail"), dict) else None
+    check(st == 504 and phase == "copy", f"D3a 1ms budget -> 504 in copy [-> {st} phase={phase}]")
+    check(isinstance(js.get("detail"), dict) and js["detail"]["replica_cleaned_up"] is True,
+          "D3a replica cleaned up after the timeout")
+
+    st, js = req("POST", app1, "/index-trial",
+                 {**body, "time_limit_ms": 300, "copy_pause_ms_per_tick": 20})
+    phase = js.get("detail", {}).get("phase") if isinstance(js.get("detail"), dict) else None
+    check(st == 504 and phase == "copy", f"D3b slowed copy -> 504 in copy [-> {st} phase={phase}]")
+
+    # Adaptive limits derived from the D1 timings (same machine, same data):
+    # copy fits the budget, the full scan does not.
+    limit = max(int(2 * copy_ms) + 20, int(copy_ms + query_ms / 2))
+    st, js = req("POST", app1, "/index-trial", {**body, "time_limit_ms": limit})
+    phase = js.get("detail", {}).get("phase") if isinstance(js.get("detail"), dict) else None
+    check(st == 504 and phase == "query_without_index",
+          f"D3c limit={limit}ms -> 504 in query_without_index [-> {st} phase={phase}]")
+
+    # Timeout inside create_index: aim the deadline at the middle of the index
+    # build using measured phase timings; recalibrate and retry if it drifts.
+    hit, last = False, ""
+    for attempt in range(4):
+        limit = int(copy_ms + query_ms + index_ms * 0.5) + 10
+        st, js = req("POST", app1, "/index-trial", {**body, "time_limit_ms": limit})
+        phase = js.get("detail", {}).get("phase") if st == 504 else "completed"
+        last = f"attempt {attempt}: limit={limit} -> {st} phase={phase}"
+        if st == 504 and phase == "create_index":
+            hit = True
+            break
+        if st == 200:  # limit too generous: recalibrate from this run's timings
+            copy_ms = js["phases"]["copy"]["ms"]
+            query_ms = js["phases"]["query_without_index"]["ms"]
+            index_ms = js["phases"]["create_index"]["ms"]
+        elif isinstance(js.get("detail"), dict):
+            done = js["detail"].get("phases_completed", {})
+            copy_ms = done.get("copy", {}).get("ms", copy_ms)
+            query_ms = done.get("query_without_index", {}).get("ms", query_ms)
+            if phase == "query_without_index":
+                query_ms *= 1.3  # died inside it; the real duration is larger
+    check(hit, f"D3d adaptive limit -> 504 in create_index ({last})")
+
+    # ---- D4: parameter validation ----
+    st, js = req("POST", app1, "/index-trial", {**body, "id_min": 100, "id_max": 5})
+    check(st == 400, f"D4 id_min > id_max -> 400 [-> {st}]")
+    st, js = req("POST", app1, "/index-trial", {**body, "time_limit_ms": 0})
+    check(st == 422, f"D4 non-positive time limit -> 422 [-> {st}]")
+
+    # ---- D5: filesystem-level checks (only when the data dir is reachable) ----
+    if data_dir:
+        leftovers = [f for f in os.listdir(data_dir) if f.startswith("index_trial_")]
+        check(not leftovers, f"D5 no leaked replica files ({leftovers[:3]})")
+
+        # If the main db already indexes service_id, the trial must refuse.
+        conn = sqlite3.connect(os.path.join(data_dir, "app.db"), timeout=30)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_deployments_service_id ON deployments(service_id)")
+        conn.commit()
+        conn.close()
+        st, js = req("POST", app1, "/index-trial", body)
+        check(st == 409, f"D5 trial refused: main db already has a service_id index [-> {st}]")
+        conn = sqlite3.connect(os.path.join(data_dir, "app.db"), timeout=30)
+        conn.execute("DROP INDEX IF EXISTS idx_deployments_service_id")
+        conn.commit()
+        conn.close()
+        st, js = req("POST", app1, "/index-trial", body)
+        check(st == 200 and js.get("records_match") is True,
+              "D5 trial works again after dropping the main-db index")
+        leftovers = [f for f in os.listdir(data_dir) if f.startswith("index_trial_")]
+        check(not leftovers, f"D5 no leaked replica files after the 409 path ({leftovers[:3]})")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--app1", type=int, default=8001)
     parser.add_argument("--app2", type=int, default=8002)
     parser.add_argument("--restart-hook", default=None,
                         help="shell command that restarts the app1 process")
+    parser.add_argument("--data-dir", default=None,
+                        help="host directory holding app.db (local runs only); "
+                             "enables filesystem-level checks (replica leaks, "
+                             "main-db index detection)")
     args = parser.parse_args()
 
     print(f"targets: app1=:{args.app1} app2=:{args.app2}")
@@ -452,6 +622,7 @@ def main():
     phase_a(args.app1, args.app2)
     phase_b(args.app1, args.app2, args.restart_hook)
     phase_c(args.app1, args.app2)
+    phase_d(args.app1, args.app2, args.data_dir)
 
     print(f"\n{CHECKS} checks, {len(FAILURES)} failures")
     if FAILURES:

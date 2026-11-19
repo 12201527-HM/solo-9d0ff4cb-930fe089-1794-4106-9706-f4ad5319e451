@@ -41,8 +41,13 @@ Invariants
   can never be in an "enabled but orphans exist" state.
 """
 
+import hashlib
+import json
 import os
+import random
 import sqlite3
+import time
+import uuid
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 
@@ -129,6 +134,14 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def utcnow_ms() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def db_directory() -> str:
+    return os.path.dirname(os.path.abspath(DB_PATH))
+
+
 def connect() -> sqlite3.Connection:
     # isolation_level=None -> autocommit; multi-statement sections use
     # explicit BEGIN IMMEDIATE so check-and-act sequences are atomic
@@ -153,6 +166,22 @@ def immediate_txn(conn: sqlite3.Connection):
 def init_db() -> None:
     directory = os.path.dirname(os.path.abspath(DB_PATH))
     os.makedirs(directory, exist_ok=True)
+    # Both service processes start at the same moment (docker compose up) and
+    # race to create/upgrade the shared file. Switching journal_mode to WAL
+    # needs every other process out of the database and can return
+    # "database is locked" WITHOUT consulting the busy handler, so retry at
+    # the application level.
+    for attempt in range(50):
+        try:
+            _init_db_once()
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or attempt == 49:
+                raise
+            time.sleep(0.2)
+
+
+def _init_db_once() -> None:
     conn = connect()
     try:
         conn.execute("PRAGMA journal_mode = WAL")
@@ -181,13 +210,15 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Online FK enablement demo",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
     description=(
         "Legacy `deployments.service_id` has no enforced foreign key. "
         "Flow: seed data (orphans allowed while state=off) -> POST /validation/start "
         "-> POST /validation/step (batched scan) -> fix orphans via PATCH /deployments/{id} "
-        "-> POST /validation/finalize (atomic zero-orphan gate) -> state=enabled."
+        "-> POST /validation/finalize (atomic zero-orphan gate) -> state=enabled. "
+        "Also: POST /index-trial measures the deployment-lookup query cost before/after "
+        "a `service_id` index on a throwaway replica (main database stays writable)."
     ),
 )
 
@@ -409,6 +440,349 @@ def get_orphans():
 
 
 # --------------------------------------------------------------------------- #
+# online index trial (everything runs on a throwaway replica of the database)
+# --------------------------------------------------------------------------- #
+#
+# Question answered here: "deployment lookups are slow -- would an index on
+# deployments.service_id reduce the query cost?"  The trial never touches the
+# main database beyond taking one consistent snapshot:
+#
+#   1. copy     VACUUM INTO copies one committed snapshot of the main database
+#               to a fresh replica file. In WAL mode this holds a read
+#               transaction, so BOTH service processes keep writing the main
+#               database while the copy runs. The source connection is closed
+#               the moment the replica is ready (snapshot released).
+#   2. query    the trial query runs on the replica; EXPLAIN QUERY PLAN and the
+#               executed SQLite VM steps (counted via the progress handler, one
+#               callback per opcode) are recorded.
+#   3. index    CREATE INDEX + ANALYZE, on the replica only.
+#   4. query    the same query again, same snapshot, same parameters.
+#   5. compare  the performance comparison is only reported when both runs
+#               returned identical deployment records.
+#
+# The time limit covers copy + index + both queries. Every statement runs with
+# a progress-handler guard that aborts it (SQLITE_INTERRUPT) once the deadline
+# has passed, and the deadline is re-checked between phases; a timeout stops
+# the trial and names the phase it died in.
+
+TRIAL_INDEX_NAME = "idx_deployments_service_id"
+TRIAL_SQL = (
+    "SELECT id, service_id, note FROM deployments "
+    "WHERE service_id = ? AND id BETWEEN ? AND ? ORDER BY id"
+)
+
+
+class TrialIn(BaseModel):
+    service_id: int = Field(description="look up deployments of this service")
+    id_min: int = Field(1, description="deployment id range, lower bound (inclusive)")
+    id_max: int = Field(
+        9007199254740991,  # 2^53 - 1: effectively "no bound", stays exact in JSON/JS
+        description="deployment id range, upper bound (inclusive)",
+    )
+    time_limit_ms: int = Field(
+        10_000, gt=0, le=600_000,
+        description="total budget for copy + index build + both queries",
+    )
+    copy_pause_ms_per_tick: int = Field(
+        0, ge=0, le=100,
+        description="testing knob: sleep this many ms every 1000 VM ops during the "
+                    "copy phase, to widen the window in which writers can interleave",
+    )
+
+
+class TrialTimeout(Exception):
+    """The trial's time budget ran out; carries the phase it ran out in."""
+
+    def __init__(self, phase: str):
+        super().__init__(phase)
+        self.phase = phase
+
+
+def deadline_guard(deadline: float, pause_ms_per_tick: int = 0):
+    """Progress-handler callback that aborts the running statement (return 1 ->
+    SQLITE_INTERRUPT) once the trial deadline has passed."""
+    def guard():
+        if pause_ms_per_tick:
+            time.sleep(pause_ms_per_tick / 1000)
+        return 1 if time.monotonic() > deadline else 0
+    return guard
+
+
+def timeout_if_interrupted(exc: sqlite3.OperationalError, phase: str):
+    """Translate SQLITE_INTERRUPT (raised by the deadline guard) into TrialTimeout."""
+    if "interrupted" in str(exc):
+        raise TrialTimeout(phase) from exc
+    raise exc
+
+
+def check_deadline(deadline: float, phase: str):
+    if time.monotonic() > deadline:
+        raise TrialTimeout(phase)
+
+
+def trial_query(conn: sqlite3.Connection, params: tuple, deadline: float, phase: str):
+    """Run the trial query, counting executed SQLite VM opcodes via the progress
+    handler (one callback per opcode). Returns (rows, vm_steps, wall_ms)."""
+    steps = 0
+
+    def guard():
+        nonlocal steps
+        steps += 1
+        # checking the clock every 4096 opcodes bounds the overhead while still
+        # stopping within a few thousand opcodes of the deadline
+        if (steps & 0xFFF) == 0 and time.monotonic() > deadline:
+            return 1
+        return 0
+
+    conn.set_progress_handler(guard, 1)
+    t0 = time.monotonic()
+    try:
+        rows = [dict(r) for r in conn.execute(TRIAL_SQL, params).fetchall()]
+    except sqlite3.OperationalError as exc:
+        timeout_if_interrupted(exc, phase)
+        raise
+    finally:
+        conn.set_progress_handler(None, 0)
+    return rows, steps, (time.monotonic() - t0) * 1000
+
+
+def trial_query_plan(conn: sqlite3.Connection, params: tuple) -> list[str]:
+    return [r["detail"] for r in conn.execute("EXPLAIN QUERY PLAN " + TRIAL_SQL, params)]
+
+
+def quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def service_id_indexes(conn: sqlite3.Connection) -> list[dict]:
+    """Indexes on deployments whose first column is service_id."""
+    found = []
+    for r in conn.execute("PRAGMA index_list(deployments)"):
+        cols = [
+            i["name"]
+            for i in conn.execute(f"PRAGMA index_info({quote_ident(r['name'])})")
+        ]
+        if cols and cols[0] == "service_id":
+            found.append({"name": r["name"], "columns": cols})
+    return found
+
+
+def cleanup_replica(replica_path: str) -> bool:
+    ok = True
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            os.remove(replica_path + suffix)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            ok = False
+    return ok
+
+
+def run_index_trial(body: TrialIn, deadline: float, replica_path: str, phases: dict):
+    """Execute copy -> query -> create index -> query on a fresh replica.
+    ``phases`` is filled in as phases complete (also used for timeout reports)."""
+    params = (body.service_id, body.id_min, body.id_max)
+
+    # ---- phase 1: copy one committed snapshot of the main database ---------
+    phase = "copy"
+    check_deadline(deadline, phase)
+    started = utcnow_ms()
+    t0 = time.monotonic()
+    src = connect()
+    try:
+        src.set_progress_handler(
+            deadline_guard(deadline, body.copy_pause_ms_per_tick), 1000)
+        try:
+            # VACUUM INTO holds a read transaction on the main database; in WAL
+            # mode writers on either process are not blocked, and the replica
+            # is one consistent committed snapshot.
+            src.execute("VACUUM INTO ?", (replica_path,))
+        except sqlite3.OperationalError as exc:
+            timeout_if_interrupted(exc, phase)
+            raise
+    finally:
+        src.set_progress_handler(None, 0)
+        # the replica is ready -> release the main-database snapshot at once;
+        # nothing below touches the main database again (one short read at the
+        # very end verifies it gained no index).
+        src.close()
+    phases[phase] = {
+        "ms": round((time.monotonic() - t0) * 1000, 1),
+        "started_at": started,
+        "finished_at": utcnow_ms(),
+        "replica_bytes": os.path.getsize(replica_path),
+        "main_snapshot_released": True,
+    }
+
+    replica = sqlite3.connect(replica_path, isolation_level=None)
+    replica.row_factory = sqlite3.Row
+    try:
+        existing = service_id_indexes(replica)
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "main database already has an index leading with "
+                               "deployments.service_id; a trial would measure nothing",
+                    "existing_indexes": existing,
+                },
+            )
+        phases[phase]["deployments_in_snapshot"] = replica.execute(
+            "SELECT COUNT(*) AS c FROM deployments").fetchone()["c"]
+
+        # ---- phase 2: the trial query, without the index --------------------
+        phase = "query_without_index"
+        check_deadline(deadline, phase)
+        plan_before = trial_query_plan(replica, params)
+        started = utcnow_ms()
+        rows_before, steps_before, ms_before = trial_query(replica, params, deadline, phase)
+        phases[phase] = {
+            "ms": round(ms_before, 1),
+            "started_at": started,
+            "finished_at": utcnow_ms(),
+            "plan": plan_before,
+            "vm_steps": steps_before,
+            "rows": len(rows_before),
+        }
+
+        # ---- phase 3: build the index, on the replica only ------------------
+        phase = "create_index"
+        check_deadline(deadline, phase)
+        started = utcnow_ms()
+        replica.set_progress_handler(deadline_guard(deadline), 1000)
+        try:
+            t0 = time.monotonic()
+            replica.execute(
+                f"CREATE INDEX {quote_ident(TRIAL_INDEX_NAME)} "
+                "ON deployments(service_id)"
+            )
+            index_ms = (time.monotonic() - t0) * 1000
+            t0 = time.monotonic()
+            replica.execute("ANALYZE")  # let the planner make an informed choice
+            analyze_ms = (time.monotonic() - t0) * 1000
+        except sqlite3.OperationalError as exc:
+            timeout_if_interrupted(exc, phase)
+            raise
+        finally:
+            replica.set_progress_handler(None, 0)
+        phases[phase] = {
+            "ms": round(index_ms, 1),
+            "analyze_ms": round(analyze_ms, 1),
+            "started_at": started,
+            "finished_at": utcnow_ms(),
+            "index": TRIAL_INDEX_NAME,
+        }
+
+        # ---- phase 4: the same query again, with the index ------------------
+        phase = "query_with_index"
+        check_deadline(deadline, phase)
+        plan_after = trial_query_plan(replica, params)
+        started = utcnow_ms()
+        rows_after, steps_after, ms_after = trial_query(replica, params, deadline, phase)
+        phases[phase] = {
+            "ms": round(ms_after, 1),
+            "started_at": started,
+            "finished_at": utcnow_ms(),
+            "plan": plan_after,
+            "vm_steps": steps_after,
+            "rows": len(rows_after),
+        }
+    finally:
+        replica.close()
+
+    # One short fresh read on the main database, after the fact: prove the
+    # index exists on the replica only, never on the main database.
+    main = connect()
+    try:
+        main_index_names = [ix["name"] for ix in service_id_indexes(main)]
+    finally:
+        main.close()
+
+    records_match = rows_before == rows_after
+    digest = hashlib.sha256(
+        json.dumps(rows_before, separators=(",", ":")).encode()
+    ).hexdigest()
+    result = {
+        "served_by": SERVER_NAME,
+        "status": "ok",
+        "query": {
+            "sql": TRIAL_SQL,
+            "service_id": body.service_id,
+            "id_min": body.id_min,
+            "id_max": body.id_max,
+        },
+        "time_limit_ms": body.time_limit_ms,
+        "phases": phases,
+        "records_match": records_match,
+        "rows_compared": len(rows_before),
+        "records_sha256": digest,
+        "records_sample": rows_before[:10],
+        "main_db_index_present_after_trial": main_index_names,
+        "performance": None,
+    }
+    if records_match:
+        # the performance comparison is only meaningful -- and only reported --
+        # when both queries returned the same deployment records
+        result["performance"] = {
+            "vm_steps_before": steps_before,
+            "vm_steps_after": steps_after,
+            "vm_steps_saved": steps_before - steps_after,
+            "vm_steps_ratio": round(steps_before / steps_after, 1) if steps_after else None,
+            "plan_changed": plan_before != plan_after,
+            "wall_ms_before": round(ms_before, 1),
+            "wall_ms_after": round(ms_after, 1),
+            "note": "vm_steps = SQLite VM opcodes executed, counted via the "
+                    "progress handler (1 callback per opcode); wall_ms includes "
+                    "that counting overhead",
+        }
+    else:
+        result["records_mismatch"] = {
+            "rows_without_index": len(rows_before),
+            "rows_with_index": len(rows_after),
+            "detail": "record sets differ; no performance comparison is given",
+        }
+    return result
+
+
+@app.post("/index-trial")
+def index_trial(body: TrialIn):
+    """Measure the cost of the deployment-lookup query before and after adding
+    an index on ``deployments.service_id`` -- on a throwaway replica, while the
+    main database stays writable. Both queries use the same committed snapshot;
+    the time limit covers copy + index build + both queries (HTTP 504 naming
+    the phase if it is exceeded)."""
+    if body.id_min > body.id_max:
+        raise HTTPException(status_code=400, detail="id_min must be <= id_max")
+    t_start = time.monotonic()
+    deadline = t_start + body.time_limit_ms / 1000
+    replica_path = os.path.join(
+        db_directory(), f"index_trial_{SERVER_NAME}_{uuid.uuid4().hex}.db"
+    )
+    phases: dict = {}
+    try:
+        result = run_index_trial(body, deadline, replica_path, phases)
+    except TrialTimeout as tt:
+        raise HTTPException(
+            status_code=504,
+            detail={
+                "error": "trial_time_limit_exceeded",
+                "phase": tt.phase,
+                "phases_completed": phases,
+                "elapsed_ms": round((time.monotonic() - t_start) * 1000, 1),
+                "time_limit_ms": body.time_limit_ms,
+                "replica_cleaned_up": cleanup_replica(replica_path),
+            },
+        )
+    except BaseException:
+        cleanup_replica(replica_path)
+        raise
+    result["replica_cleaned_up"] = cleanup_replica(replica_path)
+    result["elapsed_ms"] = round((time.monotonic() - t_start) * 1000, 1)
+    return result
+
+
+# --------------------------------------------------------------------------- #
 # validation lifecycle
 # --------------------------------------------------------------------------- #
 
@@ -565,9 +939,50 @@ def validation_findings():
 # demo / ops
 # --------------------------------------------------------------------------- #
 
+@app.post("/demo/seed")
+def demo_seed(
+    services: int = Query(20, ge=1, le=500),
+    deployments: int = Query(20_000, ge=1, le=1_000_000),
+):
+    """Demo helper: bulk-create services and deployments so the index trial has
+    meaningful data. Deployments reference existing services only, so seeding
+    is accepted in any constraint state (off / validating / enabled)."""
+    conn = connect()
+    try:
+        t0 = time.monotonic()
+        rng = random.Random()
+        with immediate_txn(conn):
+            tag = uuid.uuid4().hex[:8]
+            for i in range(services):
+                conn.execute("INSERT INTO services (name) VALUES (?)", (f"seed-{tag}-{i}",))
+            svc_ids = [r["id"] for r in conn.execute("SELECT id FROM services")]
+            for chunk in range(0, deployments, 10_000):
+                batch = [
+                    (rng.choice(svc_ids), f"seed-{chunk + i}")
+                    for i in range(min(10_000, deployments - chunk))
+                ]
+                conn.executemany(
+                    "INSERT INTO deployments (service_id, note) VALUES (?, ?)", batch
+                )
+            total_deployments = conn.execute(
+                "SELECT COUNT(*) AS c FROM deployments").fetchone()["c"]
+        return {
+            "served_by": SERVER_NAME,
+            "services_created": services,
+            "deployments_created": deployments,
+            "total_services": len(svc_ids),
+            "total_deployments": total_deployments,
+            "ms": round((time.monotonic() - t0) * 1000, 1),
+        }
+    finally:
+        conn.close()
+
+
 @app.post("/demo/reset")
 def demo_reset():
-    """Demo helper: wipe all data, drop enforcement triggers, state -> off."""
+    """Demo helper: wipe all data, drop enforcement triggers, state -> off.
+    Also removes leftover index-trial replica files (a trial running right now
+    would lose its replica -- do not reset mid-trial)."""
     conn = connect()
     try:
         with immediate_txn(conn):
@@ -588,7 +1003,19 @@ def demo_reset():
                 "UPDATE constraint_state SET state = 'off', updated_at = ? WHERE id = 1",
                 (utcnow(),),
             )
-        return {"served_by": SERVER_NAME, "state": "off"}
+        replicas_removed = 0
+        for fname in os.listdir(db_directory()):
+            if fname.startswith("index_trial_"):
+                try:
+                    os.remove(os.path.join(db_directory(), fname))
+                    replicas_removed += 1
+                except OSError:
+                    pass
+        return {
+            "served_by": SERVER_NAME,
+            "state": "off",
+            "trial_replicas_cleaned": replicas_removed,
+        }
     finally:
         conn.close()
 
@@ -611,5 +1038,6 @@ def index():
             "GET /orphans, PATCH /deployments/{id} to correct",
             "POST /validation/finalize",
             "GET /validation/status",
+            "POST /demo/seed, then POST /index-trial (index cost trial on a replica)",
         ],
     }
